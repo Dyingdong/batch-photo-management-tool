@@ -165,7 +165,35 @@ enum PhotoTask: String, CaseIterable, Identifiable {
 
 // MARK: - 数据模型
 
+private struct SafetyError: LocalizedError {
+    let errorDescription: String?
+    init(_ message: String) { errorDescription = message }
+}
+
+struct FileStamp: Codable, Hashable {
+    let device: UInt64
+    let inode: UInt64
+    let size: UInt64
+    let modified: Date
+
+    init(_ url: URL) throws {
+        let a = try FileManager.default.attributesOfItem(atPath: url.path)
+        guard a[.type] as? FileAttributeType == .typeRegular,
+              let dev = a[.systemNumber] as? NSNumber,
+              let id = a[.systemFileNumber] as? NSNumber,
+              let bytes = a[.size] as? NSNumber,
+              let date = a[.modificationDate] as? Date else {
+            throw SafetyError("无法验证照片身份")
+        }
+        device = dev.uint64Value
+        inode = id.uint64Value
+        size = bytes.uint64Value
+        modified = date
+    }
+}
+
 struct FileSnapshot: Hashable {
+    let stamp: FileStamp
     let url: URL
     let name: String
     let stem: String
@@ -207,11 +235,12 @@ struct LogRecord: Codable, Identifiable {
     let type: String          // mkdir / move / copy
     let src: String
     let dst: String
+    var stamp: FileStamp?
     var time: Date?
 
     var id: String { tx + "|" + type + "|" + src + "|" + dst }
 
-    enum CodingKeys: String, CodingKey { case tx, type, src, dst, time }
+    enum CodingKeys: String, CodingKey { case tx, type, src, dst, time, stamp }
 
     init(tx: String, type: String, src: String = "", dst: String = "", time: Date? = Date()) {
         self.tx = tx
@@ -227,6 +256,7 @@ struct LogRecord: Codable, Identifiable {
         type = try c.decode(String.self, forKey: .type)
         src = try c.decodeIfPresent(String.self, forKey: .src) ?? ""
         dst = try c.decodeIfPresent(String.self, forKey: .dst) ?? ""
+        stamp = try c.decodeIfPresent(FileStamp.self, forKey: .stamp)
         time = try c.decodeIfPresent(Date.self, forKey: .time)
     }
 }
@@ -246,6 +276,7 @@ struct UndoResult: Identifiable {
     var restored = 0
     var renamed = 0
     var failed = 0
+    var failureDetails: [String] = []
     var trashedRestored = 0   // 其中从废纸篓搬回的数量
     var tx: String?
 }
@@ -282,7 +313,15 @@ final class PhotoManager: ObservableObject {
     @Published var logs: [LogRecord] = []
     @Published var lastMessage = ""
 
-    private var currentTx: String?
+    private var scanError: String?
+    private var movedRaw = Set<String>()
+    private var movedJpg = Set<String>()
+
+    private func pairKey(_ url: URL) -> String {
+        let stem = url.deletingPathExtension().lastPathComponent
+            .trimmingCharacters(in: .whitespaces).lowercased()
+        return url.deletingLastPathComponent().standardizedFileURL.path + "/" + stem
+    }
     private var securityScoped = false
 
     deinit {
@@ -309,6 +348,21 @@ final class PhotoManager: ObservableObject {
         isScanning = true
         defer { isScanning = false }
 
+        scanError = nil
+        do { logs = try readLogs() } catch {
+            scanError = "操作日志无法读取，请检查后重试。"
+            logs = []
+        }
+        movedRaw.removeAll()
+        movedJpg.removeAll()
+        for record in logs where record.type == "move" {
+            let original = URL(fileURLWithPath: record.src)
+            switch FileKind.classify(original.lastPathComponent) {
+            case .raw: movedRaw.insert(pairKey(original))
+            case .jpg: movedJpg.insert(pairKey(original))
+            case nil: break
+            }
+        }
         let dirs = collectDirs(root: root)
         var result: [DirSnapshot] = []
 
@@ -349,7 +403,7 @@ final class PhotoManager: ObservableObject {
 
         snapshots = result
         recalcStats()
-        logs = loadLogs()
+        if let scanError { lastMessage = scanError }
     }
 
     /// 按当前范围（含/不含子文件夹）重新聚合概览统计。
@@ -382,7 +436,7 @@ final class PhotoManager: ObservableObject {
                 at: dir,
                 includingPropertiesForKeys: [.isDirectoryKey],
                 options: [.skipsHiddenFiles]
-            ) else { return }
+            ) else { scanError = "无法读取目录 " + dir.path; return }
 
             for entry in entries {
                 let isDir = (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
@@ -404,17 +458,20 @@ final class PhotoManager: ObservableObject {
             at: dir,
             includingPropertiesForKeys: [.isRegularFileKey],
             options: [.skipsHiddenFiles]
-        ) else { return [] }
+        ) else { scanError = "无法读取目录 " + dir.path; return [] }
 
         var files: [FileSnapshot] = []
         for entry in entries {
-            let isFile = (try? entry.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) ?? false
-            guard isFile else { continue }
+
             let name = entry.lastPathComponent
             guard let kind = FileKind.classify(name) else { continue }
             let stem = (name as NSString).deletingPathExtension
                 .trimmingCharacters(in: .whitespaces).lowercased()
-            files.append(FileSnapshot(url: entry, name: name, stem: stem, kind: kind))
+            guard let stamp = try? FileStamp(entry) else {
+                scanError = "无法验证文件 " + entry.path
+                continue
+            }
+            files.append(FileSnapshot(stamp: stamp, url: entry, name: name, stem: stem, kind: kind))
         }
         return files
     }
@@ -469,6 +526,8 @@ final class PhotoManager: ObservableObject {
             for dir in dirs {
                 let files = task == .deleteUnmatchedRaw ? dir.unmatchedRaw : dir.orphanJpg
                 for file in files {
+                    let moved = task == .deleteUnmatchedRaw ? movedJpg : movedRaw
+                    guard !moved.contains(pairKey(file.url)) else { continue }
                     // target 用源文件占位；删除任务不使用 target 做移动，仅用于预览展示
                     items.append(PreviewItem(
                         source: file.url,
@@ -504,9 +563,17 @@ final class PhotoManager: ObservableObject {
             return r
         }
 
+        let confirmed = planStamps(task)
+        rescan()
         let items = preview(for: task)
         var result = OperationResult()
         result.isTrash = task.isTrashTask
+        if let issue = scanError ?? (confirmed != planStamps(task) ? "文件或配对已变化，已刷新清单，请重新确认。" : nil) {
+            result.failed = 1
+            result.failureDetails.append(issue)
+            lastMessage = issue
+            return result
+        }
         guard !items.isEmpty else {
             result.noFilesHint = true
             result.targetURL = targetURL(for: task)
@@ -514,26 +581,72 @@ final class PhotoManager: ObservableObject {
             return result
         }
 
-        beginTx()
-        var ensuredDirs: Set<String> = []
-
-        for item in items {
-            if task.isTrashTask {
-                safeTrash(item.source, result: &result)
-                continue
+        let tx = UUID().uuidString
+        let fm = FileManager.default
+        do {
+            try saveLogs(logs)
+            for item in items {
+                let src = item.source
+                var destination: URL?
+                do {
+                    guard try FileStamp(src) == confirmed[src], insideRoot(src) else {
+                        throw SafetyError("文件已变化，请重新扫描")
+                    }
+                    let dst: URL
+                    let type: String
+                    if task.isTrashTask {
+                        // 大批量操作期间，前面的文件可能已经处理了很久。
+                        let neighbors = filesIn(item.sourceDir)
+                        let counterpart: FileKind = task == .deleteUnmatchedRaw ? .jpg : .raw
+                        guard scanError == nil, !neighbors.contains(where: {
+                            $0.kind == counterpart && pairKey($0.url) == pairKey(src)
+                        }), try FileStamp(src) == confirmed[src] else {
+                            throw SafetyError("文件或配对发生变化，请重新确认")
+                        }
+                        var trash: NSURL?
+                        try fm.trashItem(at: src, resultingItemURL: &trash)
+                        guard let actual = trash as URL? else {
+                            throw SafetyError("文件已进入废纸篓，无法获取恢复路径，请手动恢复")
+                        }
+                        dst = actual
+                        type = "delete"
+                    } else {
+                        let dir = item.target.deletingLastPathComponent()
+                        guard insideRoot(dir), (try? fm.destinationOfSymbolicLink(atPath: dir.path)) == nil else {
+                            throw SafetyError("目标目录不安全")
+                        }
+                        if !fm.fileExists(atPath: dir.path) {
+                            try fm.createDirectory(at: dir, withIntermediateDirectories: false)
+                            try appendRecord(LogRecord(tx: tx, type: "mkdir", dst: dir.path))
+                        }
+                        dst = uniquePath(item.target)
+                        type = item.isCopy ? "copy" : "move"
+                        if item.isCopy { try fm.copyItem(at: src, to: dst) }
+                        else { try fm.moveItem(at: src, to: dst) }
+                    }
+                    destination = dst
+                    var record = LogRecord(tx: tx, type: type, src: src.path, dst: dst.path)
+                    record.stamp = try FileStamp(dst)
+                    try appendRecord(record)
+                    result.succeeded += 1
+                } catch {
+                    result.failed += 1
+                    var detail = src.lastPathComponent + "：" + error.localizedDescription
+                    if let dst = destination {
+                        do {
+                            if item.isCopy { try fm.trashItem(at: dst, resultingItemURL: nil) }
+                            else { try fm.moveItem(at: dst, to: src) }
+                            detail += "，已回退本项"
+                        } catch { detail += "，请手动检查 " + dst.path }
+                    }
+                    result.failureDetails.append(detail)
+                    break
+                }
             }
-            let dir = item.target.deletingLastPathComponent()
-            if !ensuredDirs.contains(dir.path) {
-                safeMkdir(dir)
-                ensuredDirs.insert(dir.path)
-            }
-            if item.isCopy {
-                safeCopy(item.source, item.target, result: &result)
-            } else {
-                safeMove(item.source, item.target, result: &result)
-            }
+        } catch {
+            result.failed = 1
+            result.failureDetails.append("日志无法写入，已停止：" + error.localizedDescription)
         }
-        currentTx = nil
 
         result.targetURL = targetURL(for: task)
         let summary = result.failed == 0
@@ -544,62 +657,33 @@ final class PhotoManager: ObservableObject {
         return result
     }
 
-    private func beginTx() {
-        currentTx = UUID().uuidString
+    private func planStamps(_ task: PhotoTask) -> [URL: FileStamp] {
+        let sources = Set(preview(for: task).map { $0.source })
+        var plan: [URL: FileStamp] = [:]
+        for dir in snapshots {
+            for file in dir.rawFiles + dir.jpgFiles where sources.contains(file.url) {
+                plan[file.url] = file.stamp
+            }
+        }
+        return plan
     }
 
-    private func safeMkdir(_ dir: URL) {
-        guard !FileManager.default.fileExists(atPath: dir.path) else { return }
-        do {
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            log("mkdir", dst: dir.path)
-        } catch {
-            // 目录创建失败会在后续文件操作中体现
+    private func insideRoot(_ url: URL) -> Bool {
+        guard let root = rootURL?.resolvingSymlinksInPath().standardizedFileURL else { return false }
+        var existing = url.standardizedFileURL
+        while !FileManager.default.fileExists(atPath: existing.path) {
+            guard existing.pathComponents.count > 1,
+                  (try? FileManager.default.destinationOfSymbolicLink(atPath: existing.path)) == nil else { return false }
+            existing.deleteLastPathComponent()
         }
-    }
-
-    private func safeMove(_ src: URL, _ dst: URL, result: inout OperationResult) {
-        let finalDst = uniquePath(dst)
-        do {
-            try FileManager.default.moveItem(at: src, to: finalDst)
-            log("move", src: src.path, dst: finalDst.path)
-            result.succeeded += 1
-        } catch {
-            result.failed += 1
-            result.failureDetails.append("\(src.lastPathComponent)：\(error.localizedDescription)")
-        }
-    }
-
-    private func safeCopy(_ src: URL, _ dst: URL, result: inout OperationResult) {
-        let finalDst = uniquePath(dst)
-        do {
-            try FileManager.default.copyItem(at: src, to: finalDst)
-            log("copy", src: src.path, dst: finalDst.path)
-            result.succeeded += 1
-        } catch {
-            result.failed += 1
-            result.failureDetails.append("\(src.lastPathComponent)：\(error.localizedDescription)")
-        }
-    }
-
-    /// 移到系统废纸篓（不是永久删除）。记录 trash 后的实际路径，撤销时据此搬回原位置。
-    private func safeTrash(_ src: URL, result: inout OperationResult) {
-        var trashedURL: NSURL?
-        do {
-            try FileManager.default.trashItem(at: src, resultingItemURL: &trashedURL)
-            let trashPath = trashedURL?.path ?? ""
-            log("delete", src: src.path, dst: trashPath)
-            result.succeeded += 1
-        } catch {
-            result.failed += 1
-            result.failureDetails.append("\(src.lastPathComponent)：\(error.localizedDescription)")
-        }
+        let resolved = existing.resolvingSymlinksInPath().standardizedFileURL
+        return resolved.pathComponents.starts(with: root.pathComponents) && (resolved.path != root.path || existing.path != url.path)
     }
 
     private func uniquePath(_ path: URL) -> URL {
         guard FileManager.default.fileExists(atPath: path.path) else { return path }
         let ext = path.pathExtension
-        let base = (path.path as NSString).deletingPathExtension
+        let base = path.deletingPathExtension().lastPathComponent
         var index = 1
         while true {
             let name = ext.isEmpty ? "\(base)_\(index)" : "\(base)_\(index).\(ext)"
@@ -615,44 +699,54 @@ final class PhotoManager: ObservableObject {
         rootURL?.appendingPathComponent(GeneratedDir.logFileName)
     }
 
-    private func log(_ type: String, src: String = "", dst: String = "") {
-        guard let tx = currentTx, let url = logFileURL() else { return }
-        let record = LogRecord(tx: tx, type: type, src: src, dst: dst)
-        guard let data = try? JSONEncoder().encode(record) else { return }
-
-        var all = Data()
-        if let existing = try? Data(contentsOf: url) { all.append(existing) }
-        if !all.isEmpty, all.last != 0x0A { all.append(Data([0x0A])) }
-        all.append(data)
-        all.append(Data([0x0A]))
-        try? all.write(to: url)
-    }
-
-    func loadLogs() -> [LogRecord] {
-        guard let url = logFileURL(),
-              let data = try? Data(contentsOf: url),
-              let text = String(data: data, encoding: .utf8) else { return [] }
-
-        return text.split(separator: "\n").compactMap { line in
-            guard !line.isEmpty, let lineData = String(line).data(using: .utf8) else { return nil }
-            return try? JSONDecoder().decode(LogRecord.self, from: lineData)
+    private func readLogs() throws -> [LogRecord] {
+        guard let url = logFileURL() else { return [] }
+        let fm = FileManager.default
+        if (try? fm.destinationOfSymbolicLink(atPath: url.path)) != nil {
+            throw SafetyError("日志不能是符号链接")
+        }
+        guard fm.fileExists(atPath: url.path) else { return [] }
+        let data = try Data(contentsOf: url)
+        return try data.split(separator: 10).map {
+            let record = try JSONDecoder().decode(LogRecord.self, from: Data($0))
+            guard ["mkdir", "move", "copy", "delete"].contains(record.type),
+                  record.dst.hasPrefix("/"), record.type == "mkdir" || record.src.hasPrefix("/") else {
+                throw SafetyError("日志记录不完整")
+            }
+            return record
         }
     }
 
-    private func saveLogs(_ records: [LogRecord]) {
-        guard let url = logFileURL() else { return }
+    private func appendRecord(_ record: LogRecord) throws {
+        guard let url = logFileURL() else { throw SafetyError("未选择目录") }
+        var line = try JSONEncoder().encode(record)
+        line.append(10)
+        let handle = try FileHandle(forWritingTo: url)
+        defer { try? handle.close() }
+        let offset = try handle.seekToEnd()
+        do {
+            try handle.write(contentsOf: line)
+            try handle.synchronize()
+        } catch {
+            try handle.truncate(atOffset: offset)
+            throw error
+        }
+        logs.append(record)
+    }
+
+    private func saveLogs(_ records: [LogRecord]) throws {
+        guard let url = logFileURL() else { throw SafetyError("未选择目录") }
         let encoder = JSONEncoder()
-        var all = Data()
+        var data = Data()
         for record in records {
-            guard let data = try? encoder.encode(record) else { continue }
-            all.append(data)
-            all.append(Data([0x0A]))
+            data.append(try encoder.encode(record))
+            data.append(10)
         }
-        if all.isEmpty {
-            try? FileManager.default.removeItem(at: url)
-        } else {
-            try? all.write(to: url)
+        if FileManager.default.fileExists(atPath: url.path),
+           !FileManager.default.isWritableFile(atPath: url.path) {
+            throw SafetyError("日志只读，请检查权限")
         }
+        try data.write(to: url, options: .atomic)
         logs = records
     }
 
@@ -681,75 +775,84 @@ final class PhotoManager: ObservableObject {
     // MARK: 撤销
 
     func undoLast() -> UndoResult {
-        let records = loadLogs()
-        guard let lastTx = records.last?.tx else {
-            lastMessage = "没有可撤销的操作"
-            return UndoResult()
-        }
-
-        let group = records.filter { $0.tx == lastTx }
         var result = UndoResult()
-        result.tx = lastTx
         let fm = FileManager.default
-
-        for record in group.reversed() {
-            switch record.type {
-            case "move", "delete":
-                // move：dst 是移动后的位置；delete：dst 是废纸篓里的实际路径。两者都是搬回 src。
+        defer { rescan() }
+        do {
+            let records = try readLogs()
+            guard let tx = records.last?.tx else {
+                lastMessage = "没有可撤销的操作"
+                return result
+            }
+            guard tx == logs.last?.tx else {
+                throw SafetyError("最近一次操作已变化，请重新确认")
+            }
+            result.tx = tx
+            try saveLogs(records)
+            for index in records.indices.reversed() where records[index].tx == tx {
+                let record = records[index]
                 let dst = URL(fileURLWithPath: record.dst)
-                let src = URL(fileURLWithPath: record.src)
-                guard fm.fileExists(atPath: dst.path) else {
-                    // 废纸篓已被清空 / 文件被手动移走时，尝试按原文件名找回
-                    if record.type == "delete" { result.failed += 1 }
+                var remaining = logs
+                remaining.remove(at: index)
+                do {
+                    guard record.type == "delete" || insideRoot(dst) else {
+                        throw SafetyError("记录超出当前目录")
+                    }
+                    if record.type == "mkdir" {
+                        guard GeneratedDir.names.contains(dst.lastPathComponent) else {
+                            throw SafetyError("未知目录")
+                        }
+                        if logs.contains(where: {
+                            $0.tx == tx && $0.type != "mkdir" &&
+                            URL(fileURLWithPath: $0.dst).deletingLastPathComponent().path == dst.path
+                        }) { continue }
+                        if fm.fileExists(atPath: dst.path) {
+                            // rmdir 只删除空目录，避免检查后新到的文件被递归删除。
+                            if rmdir(dst.path) == 0 {
+                                result.restored += 1
+                            } else if errno == ENOTEMPTY {
+                                // 用户添加了其他文件，保留目录。
+                            } else {
+                                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                            }
+                        }
+                    } else {
+                        let src = URL(fileURLWithPath: record.src)
+                        guard insideRoot(src), FileKind.classify(src.lastPathComponent) != nil,
+                              FileKind.classify(dst.lastPathComponent) != nil,
+                              record.type == "delete" || GeneratedDir.names.contains(dst.deletingLastPathComponent().lastPathComponent)
+                        else { throw SafetyError("路径与整理记录不符") }
+                        guard fm.fileExists(atPath: dst.path) else { throw SafetyError("文件缺失，请放回后重试") }
+                        guard let expected = record.stamp else {
+                            throw SafetyError("旧版日志缺少文件身份，请手动恢复")
+                        }
+                        guard try FileStamp(dst) == expected else { throw SafetyError("文件已变化，已保留") }
+                        if record.type == "copy" {
+                            guard fm.contentsEqual(atPath: src.path, andPath: dst.path) else {
+                                throw SafetyError("原件缺失或内容不同，已保留副本")
+                            }
+                            try fm.trashItem(at: dst, resultingItemURL: nil)
+                        } else {
+                            let final = uniquePath(src)
+                            try fm.createDirectory(at: final.deletingLastPathComponent(), withIntermediateDirectories: true)
+                            try fm.moveItem(at: dst, to: final)
+                            if final.path != src.path { result.renamed += 1 }
+                            if record.type == "delete" { result.trashedRestored += 1 }
+                        }
+                        result.restored += 1
+                    }
+                } catch {
+                    result.failed += 1
+                    result.failureDetails.append(dst.lastPathComponent + "：" + error.localizedDescription)
                     continue
                 }
-                let final = uniquePath(src)
-                do {
-                    try fm.createDirectory(
-                        at: final.deletingLastPathComponent(),
-                        withIntermediateDirectories: true
-                    )
-                    try fm.moveItem(at: dst, to: final)
-                    result.restored += 1
-                    if final.path != src.path { result.renamed += 1 }
-                    if record.type == "delete" { result.trashedRestored += 1 }
-                } catch {
-                    result.failed += 1
-                }
-
-            case "copy":
-                let dst = URL(fileURLWithPath: record.dst)
-                guard fm.fileExists(atPath: dst.path) else { continue }
-                do {
-                    try fm.removeItem(at: dst)
-                    result.restored += 1
-                } catch {
-                    result.failed += 1
-                }
-
-            case "mkdir":
-                let dir = URL(fileURLWithPath: record.dst)
-                guard fm.fileExists(atPath: dir.path),
-                      let contents = try? fm.contentsOfDirectory(atPath: dir.path),
-                      contents.isEmpty else { continue }
-                do {
-                    try fm.removeItem(at: dir)
-                    result.restored += 1
-                } catch {
-                    result.failed += 1
-                }
-
-            default:
-                break
+                try saveLogs(remaining)
             }
+        } catch {
+            result.failed += 1
+            result.failureDetails.append("日志读写失败，已停止，请核对文件：" + error.localizedDescription)
         }
-
-        saveLogs(records.filter { $0.tx != lastTx })
-        var extra = ""
-        if result.trashedRestored > 0 { extra += "（其中 \(result.trashedRestored) 个从废纸篓搬回）" }
-        if result.renamed > 0 { extra += "（\(result.renamed) 个因同名已自动改名）" }
-        lastMessage = "已撤销最近一次操作：恢复 \(result.restored) 项\(extra)"
-        rescan()
+        lastMessage = "撤销恢复 \(result.restored) 项，失败 \(result.failed) 项"
         return result
     }
 }

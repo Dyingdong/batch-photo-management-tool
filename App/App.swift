@@ -111,7 +111,7 @@ struct ContentView: View {
             Button("取消", role: .cancel) {}
             Button("撤销", role: .destructive) { undoResult = store.undoLast() }
         } message: {
-            Text("将把最近一次操作的文件恢复到原位置。若上次是删除操作，文件会从废纸篓搬回。已撤销过的操作不可重复撤销。")
+            Text("移动或删除的照片会放回原处。撤销复制时，核对无误的副本将进入废纸篓。缺失、已修改或无法验证的文件会保留记录。")
         }
     }
 
@@ -631,7 +631,7 @@ struct DetailContent: View {
             // 底部操作区
             HStack(spacing: 12) {
                 Text(task.isTrashTask
-                     ? "文件将移到废纸篓（可恢复），并写入日志支持撤销。"
+                     ? "已排除当前日志中配对文件被移走的照片。执行前将重新核对清单。"
                      : "所有操作都会记录日志，可在顶部或状态栏一键撤销。")
                     .font(.system(size: 11))
                     .foregroundColor(task.isTrashTask ? Token.danger : Token.textTertiary)
@@ -856,7 +856,7 @@ struct ResultSheet: View {
                 Image(systemName: result.failed == 0 ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                     .font(.system(size: 20))
                     .foregroundColor(result.failed == 0 ? Token.success : Token.warning)
-                Text(result.failed == 0 ? "整理完成" : "整理完成（部分失败）")
+                Text(result.failed == 0 ? "整理完成" : "整理已停止，请检查详情")
                     .font(.system(size: 16, weight: .semibold))
             }
             Text("文件已移到系统废纸篓，可从废纸篓找回，也可 ⌘Z 撤销。")
@@ -932,7 +932,7 @@ struct UndoResultSheet: View {
                 Image(systemName: result.restored == 0 && result.failed == 0 ? "tray" : "arrow.uturn.backward.circle.fill")
                     .font(.system(size: 20))
                     .foregroundColor(result.failed == 0 ? Token.success : Token.warning)
-                Text(result.restored == 0 && result.failed == 0 ? "没有可撤销的操作" : "撤销完成")
+                Text(result.restored == 0 && result.failed == 0 ? "没有可撤销的操作" : (result.failed > 0 ? "撤销未全部完成" : "撤销完成"))
                     .font(.system(size: 16, weight: .semibold))
             }
 
@@ -949,9 +949,14 @@ struct UndoResultSheet: View {
                 .background(Token.layout)
                 .cornerRadius(Token.radiusCard)
 
-                Text(result.trashedRestored > 0
-                     ? "删除的文件已从废纸篓搬回原位置。若原位置已有同名文件，会自动添加 _1、_2 后缀，不会覆盖。"
-                     : "文件已放回原位置。若原位置已有同名文件，会自动添加 _1、_2 后缀，不会覆盖。")
+                if !result.failureDetails.isEmpty {
+                    ScrollView {
+                        Text(result.failureDetails.joined(separator: "\n"))
+                            .font(.system(size: 12)).foregroundColor(Token.danger)
+                            .textSelection(.enabled)
+                    }.frame(maxHeight: 120)
+                }
+                Text("同名恢复会自动编号。撤销复制时，已核对的副本会移入废纸篓。未完成的项目可检查后重试。")
                     .font(.system(size: 11))
                     .foregroundColor(Token.textTertiary)
                     .fixedSize(horizontal: false, vertical: true)
