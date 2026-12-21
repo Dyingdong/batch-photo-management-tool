@@ -6,6 +6,7 @@ import AppKit
 enum FileKind: String {
     case raw
     case jpg
+    case xmp
 }
 
 extension FileKind {
@@ -25,6 +26,7 @@ extension FileKind {
 
     static func classify(_ name: String) -> FileKind? {
         let ext = (name as NSString).pathExtension.lowercased()
+        if ext == "xmp" { return .xmp }
         if rawSuffixes.contains(ext) { return .raw }
         if jpgSuffixes.contains(ext) { return .jpg }
         return nil
@@ -71,6 +73,8 @@ enum PhotoTask: String, CaseIterable, Identifiable {
     case jpg
     case deleteUnmatchedRaw
     case deleteOrphanJpg
+    case deleteAllJpg
+    case deleteCr3
 
     var id: String { rawValue }
 
@@ -78,7 +82,7 @@ enum PhotoTask: String, CaseIterable, Identifiable {
         switch self {
         case .unmatchedRaw, .allRaw, .matchedRaw: return .raw
         case .jpg: return .jpg
-        case .deleteUnmatchedRaw, .deleteOrphanJpg: return .cleanup
+        case .deleteUnmatchedRaw, .deleteOrphanJpg, .deleteAllJpg, .deleteCr3: return .cleanup
         }
     }
 
@@ -90,6 +94,8 @@ enum PhotoTask: String, CaseIterable, Identifiable {
         case .jpg:                  return "汇总全部JPG"
         case .deleteUnmatchedRaw:   return "删除无同名 JPG 的 RAW"
         case .deleteOrphanJpg:      return "删除无同名 RAW 的 JPG"
+        case .deleteCr3:            return "删除 CR3 及同名 XMP"
+        case .deleteAllJpg:         return "删除所有 JPG"
         }
     }
 
@@ -101,6 +107,8 @@ enum PhotoTask: String, CaseIterable, Identifiable {
         case .jpg:                  return "square.on.square"
         case .deleteUnmatchedRaw:   return "trash"
         case .deleteOrphanJpg:      return "trash.circle"
+        case .deleteCr3:            return "trash.square"
+        case .deleteAllJpg:         return "trash.fill"
         }
     }
 
@@ -117,6 +125,10 @@ enum PhotoTask: String, CaseIterable, Identifiable {
             return "\(scope)：把 JPG 移到目标目录。"
         case .deleteUnmatchedRaw:
             return "\(scope)：把没有同名 JPG 的 RAW 移到系统废纸篓（不是永久删除，可从废纸篓找回，也可在本软件撤销）。"
+        case .deleteCr3:
+            return "\(scope)：将全部 CR3 和同目录下主文件名相同的 XMP 移到废纸篓，不区分大小写。保留其他 RAW、JPG 和无关 XMP。"
+        case .deleteAllJpg:
+            return "\(scope)：将所有 JPG 和 JPEG 移到系统废纸篓，包括有同名 RAW 的照片。保留 RAW，跳过隐藏项目和软件生成的目录。"
         case .deleteOrphanJpg:
             return "\(scope)：把没有同名 RAW 的 JPG 移到系统废纸篓（不是永久删除，可从废纸篓找回，也可在本软件撤销）。"
         }
@@ -130,7 +142,7 @@ enum PhotoTask: String, CaseIterable, Identifiable {
     var actionText: String {
         switch self {
         case .allRaw: return "复制"
-        case .deleteUnmatchedRaw, .deleteOrphanJpg: return "删除"
+        case .deleteUnmatchedRaw, .deleteOrphanJpg, .deleteAllJpg, .deleteCr3: return "删除"
         default: return "移动"
         }
     }
@@ -138,7 +150,7 @@ enum PhotoTask: String, CaseIterable, Identifiable {
     /// 是否为「移到废纸篓」的删除类任务（危险操作，需要红色确认）
     var isTrashTask: Bool {
         switch self {
-        case .deleteUnmatchedRaw, .deleteOrphanJpg: return true
+        case .deleteUnmatchedRaw, .deleteOrphanJpg, .deleteAllJpg, .deleteCr3: return true
         default: return false
         }
     }
@@ -150,14 +162,14 @@ enum PhotoTask: String, CaseIterable, Identifiable {
         case .allRaw:       return "全部RAW"
         case .matchedRaw:   return includeSubfolders ? "所有目录同名JPG的RAW" : "当前目录同名JPG的RAW"
         case .jpg:          return includeSubfolders ? "所有目录JPG" : "当前目录JPG"
-        case .deleteUnmatchedRaw, .deleteOrphanJpg: return "系统废纸篓"
+        case .deleteUnmatchedRaw, .deleteOrphanJpg, .deleteAllJpg, .deleteCr3: return "系统废纸篓"
         }
     }
 
     /// 目标目录是否在根目录下统一存放（false 表示每个源目录各放一个）
     var usesRootTarget: Bool {
         switch self {
-        case .unmatchedRaw, .deleteUnmatchedRaw, .deleteOrphanJpg: return false
+        case .unmatchedRaw, .deleteUnmatchedRaw, .deleteOrphanJpg, .deleteAllJpg, .deleteCr3: return false
         default: return true
         }
     }
@@ -200,11 +212,26 @@ struct FileSnapshot: Hashable {
     let kind: FileKind
 }
 
+private extension URL {
+    var sidecarStem: String { deletingPathExtension().lastPathComponent.lowercased() }
+}
+
 struct DirSnapshot {
     let url: URL
     let relativePath: String
     let rawFiles: [FileSnapshot]
     let jpgFiles: [FileSnapshot]
+    let xmpFiles: [FileSnapshot]
+
+    var cr3WithSidecars: [FileSnapshot] {
+        var sidecars = Dictionary(grouping: xmpFiles) { $0.url.sidecarStem }
+        var files: [FileSnapshot] = []
+        for raw in rawFiles where raw.url.pathExtension.lowercased() == "cr3" {
+            files.append(raw)
+            files += sidecars.removeValue(forKey: raw.url.sidecarStem) ?? []
+        }
+        return files
+    }
     let matchedRaw: [FileSnapshot]
     let unmatchedRaw: [FileSnapshot]
     let orphanJpg: [FileSnapshot]
@@ -355,12 +382,13 @@ final class PhotoManager: ObservableObject {
         }
         movedRaw.removeAll()
         movedJpg.removeAll()
-        for record in logs where record.type == "move" {
+        // 配对 JPG 进入废纸篓后，保留对原目录 RAW 的清理保护。
+        for record in logs where record.type == "move" || record.type == "delete" {
             let original = URL(fileURLWithPath: record.src)
             switch FileKind.classify(original.lastPathComponent) {
             case .raw: movedRaw.insert(pairKey(original))
             case .jpg: movedJpg.insert(pairKey(original))
-            case nil: break
+            case .xmp, nil: break
             }
         }
         let dirs = collectDirs(root: root)
@@ -370,10 +398,12 @@ final class PhotoManager: ObservableObject {
             let files = filesIn(dir)
             var raws: [FileSnapshot] = []
             var jpgs: [FileSnapshot] = []
+            var xmps: [FileSnapshot] = []
             for file in files {
                 switch file.kind {
                 case .raw: raws.append(file)
                 case .jpg: jpgs.append(file)
+                case .xmp: xmps.append(file)
                 }
             }
             let jpgStems = Set(jpgs.map { $0.stem })
@@ -395,6 +425,7 @@ final class PhotoManager: ObservableObject {
                 relativePath: relative,
                 rawFiles: raws,
                 jpgFiles: jpgs,
+                xmpFiles: xmps,
                 matchedRaw: matched,
                 unmatchedRaw: unmatched,
                 orphanJpg: orphanJpg
@@ -522,12 +553,19 @@ final class PhotoManager: ObservableObject {
                 }
             }
 
-        case .deleteUnmatchedRaw, .deleteOrphanJpg:
+        case .deleteUnmatchedRaw, .deleteOrphanJpg, .deleteAllJpg, .deleteCr3:
             for dir in dirs {
-                let files = task == .deleteUnmatchedRaw ? dir.unmatchedRaw : dir.orphanJpg
+                let files: [FileSnapshot]
+                if task == .deleteCr3 {
+                    files = dir.cr3WithSidecars
+                } else if task == .deleteAllJpg {
+                    files = dir.jpgFiles
+                } else if task == .deleteUnmatchedRaw {
+                    files = dir.unmatchedRaw.filter { !movedJpg.contains(pairKey($0.url)) }
+                } else {
+                    files = dir.orphanJpg.filter { !movedRaw.contains(pairKey($0.url)) }
+                }
                 for file in files {
-                    let moved = task == .deleteUnmatchedRaw ? movedJpg : movedRaw
-                    guard !moved.contains(pairKey(file.url)) else { continue }
                     // target 用源文件占位；删除任务不使用 target 做移动，仅用于预览展示
                     items.append(PreviewItem(
                         source: file.url,
@@ -585,6 +623,7 @@ final class PhotoManager: ObservableObject {
         let fm = FileManager.default
         do {
             try saveLogs(logs)
+            var lastTrashedCr3: URL?
             for item in items {
                 let src = item.source
                 var destination: URL?
@@ -595,13 +634,26 @@ final class PhotoManager: ObservableObject {
                     let dst: URL
                     let type: String
                     if task.isTrashTask {
-                        // 大批量操作期间，前面的文件可能已经处理了很久。
-                        let neighbors = filesIn(item.sourceDir)
-                        let counterpart: FileKind = task == .deleteUnmatchedRaw ? .jpg : .raw
-                        guard scanError == nil, !neighbors.contains(where: {
-                            $0.kind == counterpart && pairKey($0.url) == pairKey(src)
-                        }), try FileStamp(src) == confirmed[src] else {
-                            throw SafetyError("文件或配对发生变化，请重新确认")
+                        if task == .deleteCr3 {
+                            let ext = src.pathExtension.lowercased()
+                            guard ext == "cr3" || (ext == "xmp" &&
+                                lastTrashedCr3?.deletingLastPathComponent() == src.deletingLastPathComponent() &&
+                                lastTrashedCr3?.sidecarStem == src.sidecarStem) else {
+                                throw SafetyError("文件不是 CR3 或对应的 XMP，已停止")
+                            }
+                        } else if task == .deleteAllJpg {
+                            guard FileKind.classify(src.lastPathComponent) == .jpg else {
+                                throw SafetyError("清单中含非 JPG 文件，已停止")
+                            }
+                        } else {
+                            // 大批量操作期间，前面的文件可能已经处理了很久。
+                            let neighbors = filesIn(item.sourceDir)
+                            let counterpart: FileKind = task == .deleteUnmatchedRaw ? .jpg : .raw
+                            guard scanError == nil, !neighbors.contains(where: {
+                                $0.kind == counterpart && pairKey($0.url) == pairKey(src)
+                            }), try FileStamp(src) == confirmed[src] else {
+                                throw SafetyError("文件或配对发生变化，请重新确认")
+                            }
                         }
                         var trash: NSURL?
                         try fm.trashItem(at: src, resultingItemURL: &trash)
@@ -628,6 +680,9 @@ final class PhotoManager: ObservableObject {
                     var record = LogRecord(tx: tx, type: type, src: src.path, dst: dst.path)
                     record.stamp = try FileStamp(dst)
                     try appendRecord(record)
+                    if task == .deleteCr3 && src.pathExtension.lowercased() == "cr3" {
+                        lastTrashedCr3 = src
+                    }
                     result.succeeded += 1
                 } catch {
                     result.failed += 1
@@ -661,7 +716,7 @@ final class PhotoManager: ObservableObject {
         let sources = Set(preview(for: task).map { $0.source })
         var plan: [URL: FileStamp] = [:]
         for dir in snapshots {
-            for file in dir.rawFiles + dir.jpgFiles where sources.contains(file.url) {
+            for file in dir.rawFiles + dir.jpgFiles + dir.xmpFiles where sources.contains(file.url) {
                 plan[file.url] = file.stamp
             }
         }

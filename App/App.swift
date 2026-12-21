@@ -139,14 +139,23 @@ struct ContentView: View {
     }
 
     private func confirmAlert(for task: PhotoTask) -> Alert {
-        let count = store.preview(for: task).count
+        let plan = store.preview(for: task)
+        let count = plan.count
         let isDelete = task.isTrashTask
         let target = isDelete ? "系统废纸篓（可恢复）" : (store.targetURL(for: task)?.path ?? "各源文件夹内")
-        let message = isDelete
+        let message: String
+        if task == .deleteCr3 {
+            let cr3 = plan.filter { $0.source.pathExtension.lowercased() == "cr3" }.count
+            message = "\(task.scopeText(includeSubfolders: store.includeSubfolders))。将把 \(cr3) 个 CR3 和 \(count - cr3) 个同名 XMP 移到废纸篓。其他 RAW 和 JPG 将保留。\n\n同名 XMP 可能包含编辑记录，可用 ⌘Z 一并恢复。"
+        } else if task == .deleteAllJpg {
+            message = "\(task.scopeText(includeSubfolders: store.includeSubfolders))。将把清单中的全部 \(count) 个 JPG/JPEG 移到系统废纸篓，包括有同名 RAW 的照片。RAW 文件将保留。\n\n可用 ⌘Z 撤销。"
+        } else {
+            message = isDelete
             ? "将把 \(count) 个文件移到系统废纸篓，不是永久删除。\n可从废纸篓找回，也可在本软件一键撤销。\n\n请确认这些文件确实不再需要。"
             : "将\(task.actionText) \(count) 个文件。\n目标位置：\(target)\n\n操作会记录日志，可一键撤销。"
+        }
         return Alert(
-            title: Text(isDelete ? "确认删除 \(count) 个文件" : "确认\(task.actionText)文件"),
+            title: Text(task == .deleteCr3 ? "确认删除 CR3 及同名 XMP？" : task == .deleteAllJpg ? "确认删除所有 JPG？" : isDelete ? "确认删除 \(count) 个文件" : "确认\(task.actionText)文件"),
             message: Text(message),
             primaryButton: isDelete
                 ? .destructive(Text("移到废纸篓")) { result = store.run(task) }
@@ -630,7 +639,11 @@ struct DetailContent: View {
 
             // 底部操作区
             HStack(spacing: 12) {
-                Text(task.isTrashTask
+                Text(task == .deleteCr3
+                     ? "同名 XMP 会随 CR3 移入废纸篓，其他 RAW 保留。"
+                     : task == .deleteAllJpg
+                     ? "包括有同名 RAW 的 JPG 和 JPEG。RAW 将保留。"
+                     : task.isTrashTask
                      ? "已排除当前日志中配对文件被移走的照片。执行前将重新核对清单。"
                      : "所有操作都会记录日志，可在顶部或状态栏一键撤销。")
                     .font(.system(size: 11))
@@ -656,6 +669,7 @@ struct DetailContent: View {
     }
 
     private var targetPathText: String {
+        if task.isTrashTask { return "系统废纸篓" }
         if let url = store.targetURL(for: task) {
             return url.path
         }

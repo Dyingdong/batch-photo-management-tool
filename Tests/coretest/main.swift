@@ -196,6 +196,44 @@ check(safe.run(.jpg).failed == 1 && fm.fileExists(atPath: photo("A.JPG").path), 
 check(try String(contentsOf: photo("操作日志.jsonl"), encoding: .utf8) == "{broken", "不覆盖损坏的日志")
 
 check(mgr.undoLast().failed == 0 && exists("IMG_B.CR3") && !exists("全部RAW/IMG_B.CR3"), "撤销复制将未变更副本移入废纸篓并保留原件")
+// 全部 JPG 清理包含配对照片，沿用扫描范围和撤销机制。
+touch2("sub/DEL_A.JPG")
+touch2("sub/extra.JpEg")
+touch2("所有目录JPG/keep.jpg")
+touch2(".hidden.jpg")
+mgr2.rescan()
+mgr2.includeSubfolders = false
+check(mgr2.preview(for: .deleteAllJpg).map { $0.source.lastPathComponent } == ["DEL_A.JPG"], "仅当前目录包含配对 JPG")
+mgr2.includeSubfolders = true
+check(mgr2.preview(for: .deleteAllJpg).count == 4, "递归包含混合大小写 JPEG 和同名文件")
+touch2("late.jpg")
+check(mgr2.run(.deleteAllJpg).failed == 1 && exists2("DEL_A.JPG"), "新增 JPG 后要求重新确认")
+let allJpgResult = mgr2.run(.deleteAllJpg)
+check(allJpgResult.isTrash && allJpgResult.succeeded == 5 && allJpgResult.failed == 0, "所有选中 JPG 进入废纸篓")
+check(exists2("DEL_A.CR3") && exists2("DEL_B.CR3") && exists2(".hidden.jpg") && exists2("所有目录JPG/keep.jpg"), "保留 RAW、隐藏文件和生成目录")
+check(mgr2.preview(for: .deleteUnmatchedRaw).map { $0.source.lastPathComponent } == ["DEL_B.CR3"], "删除所有 JPG 后保护原本配对的 RAW")
+check(mgr2.undoLast().trashedRestored == 5 && exists2("sub/DEL_A.JPG") && exists2("DEL_A.JPG") && exists2("sub/extra.JpEg"), "撤销恢复同名 JPG 和 JPEG 到各自目录")
+// 仅删除 CR3 和同目录同主文件名的 XMP。
+let preserved = ["DEL_A.NEF", "DEL_A.ARW", "DEL_A.DNG", "DEL_A.CR2", "DEL_A.JPG",
+                 "DEL_B.CR3.xmp", "unrelated.xmp", "sub/DEL_A.xmp", "sub/solo.NEF", "sub/solo.XMP"]
+for name in preserved { touch2(name) }
+touch2("del_a.XmP")
+touch2("sub/Trip.01.cR3")
+touch2("sub/TRIP.01.xmp")
+mgr2.rescan()
+mgr2.includeSubfolders = false
+check(Set(mgr2.preview(for: .deleteCr3).map { $0.source.lastPathComponent }) == ["DEL_A.CR3", "del_a.XmP", "DEL_B.CR3"], "仅当前目录含 CR3 和对应 XMP，无 XMP 也可清理")
+check(mgr2.stats.rawCount == 6 && mgr2.preview(for: .allRaw).count == 6, "XMP 不计入 RAW 或参与汇总")
+mgr2.includeSubfolders = true
+check(mgr2.preview(for: .deleteCr3).count == 5, "递归匹配多点文件名、混合大小写，不跨目录")
+touch2("DEL_B.xmp")
+check(mgr2.run(.deleteCr3).failed == 1 && exists2("DEL_B.CR3"), "XMP 清单变化需重新确认")
+let cr3Files = ["DEL_A.CR3", "del_a.XmP", "DEL_B.CR3", "DEL_B.xmp", "sub/Trip.01.cR3", "sub/TRIP.01.xmp"]
+let cr3Result = mgr2.run(.deleteCr3)
+check(cr3Result.isTrash && cr3Result.succeeded == 6 && cr3Files.allSatisfy { !exists2($0) }, "CR3 与同名 XMP 移入废纸篓")
+check(preserved.allSatisfy(exists2), "保留同名其他 RAW、JPG、无关及跨目录 XMP")
+check(mgr2.preview(for: .deleteCr3).isEmpty, "不重复清理其他格式")
+check(mgr2.undoLast().trashedRestored == 6 && cr3Files.allSatisfy(exists2), "一次撤销恢复所有 CR3 及 XMP")
 print("ALL DONE. root=\(root.path) root2=\(root2.path)")
 try? fm.removeItem(at: root)
 try? fm.removeItem(at: root2)
